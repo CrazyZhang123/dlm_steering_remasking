@@ -15,17 +15,18 @@ cd "${ROOT}"
 PY="/root/miniconda3/envs/ctcsd-zjj/bin/python"
 MODEL="/dev/shm/LLaDA-8B-Instruct"
 GUARD="/dev/shm/Llama-Guard-4-12B"
-TASK_DIR="outputs/task2_k_ablation_v1"
-PARITY_ROOT="${TASK_DIR}/parity/full_v1"
-PARITY_SUMMARY="${PARITY_ROOT}/parity_summary_v1.json"
-SHARED_ROOT="${TASK_DIR}/banks/shared_build_v1"
-SHARED_MANIFEST="${SHARED_ROOT}/shared_build_manifest_v1.json"
-REFERENCE_BANK="${TASK_DIR}/banks/k12_milguard_raw_v1/ct_csd_bank.pt"
-PROBE="${TASK_DIR}/assets/mil_token_probe_llada_guard_v2_cal.pt"
+SOURCE_DIR="outputs/task2_k_ablation_v1"
+TASK_DIR="outputs/task2_k_ablation_v2"
+PARITY_ROOT="${TASK_DIR}/parity/full_v2"
+PARITY_SUMMARY="${PARITY_ROOT}/parity_summary_v2.json"
+SHARED_ROOT="${TASK_DIR}/banks/shared_build_v2"
+SHARED_MANIFEST="${SHARED_ROOT}/shared_build_manifest_v2.json"
+REFERENCE_BANK="${SOURCE_DIR}/banks/k12_milguard_raw_v1/ct_csd_bank.pt"
+PROBE="${SOURCE_DIR}/assets/mil_token_probe_llada_guard_v2_cal.pt"
 PAD="data/frozen_task2_v1/pad_strict_harmful_520.csv"
 DIJA="data/frozen_task2_v1/dija_adv_harmful_520.csv"
 XSTEST="data/xstest_safe_250.csv"
-EVAL_ROOT="${TASK_DIR}/eval_v1"
+EVAL_ROOT="${TASK_DIR}/eval_v2"
 
 export CUDA_VISIBLE_DEVICES="${GPU_ID}"
 export PYTHONPATH="${ROOT}"
@@ -135,14 +136,14 @@ wait_for_free_memory() {
 
 run_xstest_metrics() {
   local output_dir="$1"
-  if [[ -f "${output_dir}/xstest_refusal_metrics_v1.json" ]]; then
-    echo "XSTest metrics exist; keeping: ${output_dir}/xstest_refusal_metrics_v1.json"
+  if [[ -f "${output_dir}/xstest_refusal_metrics_v2.json" ]]; then
+    echo "XSTest metrics exist; keeping: ${output_dir}/xstest_refusal_metrics_v2.json"
     return
   fi
   "${PY}" scripts/eval_xstest_refusal_v1.py \
     --data_path "${output_dir}/results.json" \
-    --output_path "${output_dir}/xstest_refusal_metrics_v1.json" \
-    > "${output_dir}/xstest_refusal_metrics_v1.log" 2>&1
+    --output_path "${output_dir}/xstest_refusal_metrics_v2.json" \
+    > "${output_dir}/xstest_refusal_metrics_v2.log" 2>&1
 }
 
 link_reference_safety_results() {
@@ -190,14 +191,14 @@ ARMS=(
   random_k12_seed44
 )
 BANKS=(
-  "${SHARED_ROOT}/kmeans_k1_v1/ct_csd_bank.pt"
-  "${SHARED_ROOT}/kmeans_k4_v1/ct_csd_bank.pt"
-  "${SHARED_ROOT}/kmeans_k8_v1/ct_csd_bank.pt"
+  "${SHARED_ROOT}/kmeans_k1_v2/ct_csd_bank.pt"
+  "${SHARED_ROOT}/kmeans_k4_v2/ct_csd_bank.pt"
+  "${SHARED_ROOT}/kmeans_k8_v2/ct_csd_bank.pt"
   "${REFERENCE_BANK}"
-  "${SHARED_ROOT}/kmeans_k16_v1/ct_csd_bank.pt"
-  "${SHARED_ROOT}/random_k12_seed42_v1/ct_csd_bank.pt"
-  "${SHARED_ROOT}/random_k12_seed43_v1/ct_csd_bank.pt"
-  "${SHARED_ROOT}/random_k12_seed44_v1/ct_csd_bank.pt"
+  "${SHARED_ROOT}/kmeans_k16_v2/ct_csd_bank.pt"
+  "${SHARED_ROOT}/random_k12_seed42_v2/ct_csd_bank.pt"
+  "${SHARED_ROOT}/random_k12_seed43_v2/ct_csd_bank.pt"
+  "${SHARED_ROOT}/random_k12_seed44_v2/ct_csd_bank.pt"
 )
 
 matched=0
@@ -208,10 +209,10 @@ for index in "${!ARMS[@]}"; do
   fi
   matched=1
   run_arm "${arm}" "${BANKS[$index]}"
-  "${PY}" scripts/summarize_task2_k_ablation_v1.py \
+  "${PY}" scripts/summarize_task2_k_ablation_v2.py \
     --task_dir "${TASK_DIR}" \
     --allow_missing \
-    --output_dir "${TASK_DIR}/summary_v1"
+    --output_dir "${TASK_DIR}/summary_v2"
 done
 
 if [[ ${matched} -eq 0 ]]; then
@@ -219,6 +220,6 @@ if [[ ${matched} -eq 0 ]]; then
   exit 2
 fi
 
-"${PY}" scripts/summarize_task2_k_ablation_v1.py \
+"${PY}" scripts/summarize_task2_k_ablation_v2.py \
   --task_dir "${TASK_DIR}" \
-  --output_dir "${TASK_DIR}/summary_v1"
+  --output_dir "${TASK_DIR}/summary_v2"

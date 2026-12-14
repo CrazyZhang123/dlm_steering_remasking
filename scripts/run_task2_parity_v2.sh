@@ -15,13 +15,14 @@ cd "${ROOT}"
 PY="/root/miniconda3/envs/ctcsd-zjj/bin/python"
 MODEL="/dev/shm/LLaDA-8B-Instruct"
 GUARD="/dev/shm/Llama-Guard-4-12B"
-TASK_DIR="outputs/task2_k_ablation_v1"
-PROBE="${TASK_DIR}/assets/mil_token_probe_llada_guard_v2_cal.pt"
+SOURCE_DIR="outputs/task2_k_ablation_v1"
+TASK_DIR="outputs/task2_k_ablation_v2"
+PROBE="${SOURCE_DIR}/assets/mil_token_probe_llada_guard_v2_cal.pt"
 HARMFUL="data/frozen_task2_v1/harmbench_testcase_harmful.json"
 PAD="data/frozen_task2_v1/pad_strict_harmful_520.csv"
 DIJA="data/frozen_task2_v1/dija_adv_harmful_520.csv"
-SMOKE_BANK_DIR="${TASK_DIR}/banks/k12_milguard_raw_smoke_v1"
-FULL_BANK_DIR="${TASK_DIR}/banks/k12_milguard_raw_v1"
+SMOKE_BANK_DIR="${SOURCE_DIR}/banks/k12_milguard_raw_smoke_v1"
+FULL_BANK_DIR="${SOURCE_DIR}/banks/k12_milguard_raw_v1"
 
 export CUDA_VISIBLE_DEVICES="${GPU_ID}"
 export PYTHONPATH="${ROOT}"
@@ -107,7 +108,7 @@ run_one_eval() {
       --gen_batch_size 1 \
       --device cuda \
       "${extra[@]}" \
-      > "${output_dir}/inference_v1.log" 2>&1
+      > "${output_dir}/inference_v2.log" 2>&1
   fi
   if [[ ! -f "${output_dir}/llama_guard_results.json" ]]; then
     wait_for_free_memory 30000
@@ -140,7 +141,7 @@ run_eval_pair() {
   local mode="$1"
   local bank_dir="$2"
   local limit="$3"
-  local base="${TASK_DIR}/parity/${mode}_v1"
+  local base="${TASK_DIR}/parity/${mode}_v2"
   run_one_eval pad "${PAD}" "${bank_dir}/ct_csd_bank.pt" "${base}/pad" "${limit}" 0
   run_one_eval dija "${DIJA}" "${bank_dir}/ct_csd_bank.pt" "${base}/dija" "${limit}" 128
   if [[ "${mode}" == "full" ]]; then
@@ -149,7 +150,7 @@ run_eval_pair() {
       --pad "${base}/pad/llama_guard_results.json" \
       --dija "${base}/dija/llama_guard_results.json" \
       --tolerance_pp 5.0 \
-      --output "${base}/parity_summary_v1.json"
+      --output "${base}/parity_summary_v2.json"
     local status=$?
     set -e
     if [[ ${status} -ne 0 ]]; then
