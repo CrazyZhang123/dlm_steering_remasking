@@ -1,0 +1,155 @@
+{
+  "n_tokens": 1149824,
+  "num_clusters": 12,
+  "tau": 0.5,
+  "low_tau": 0.0,
+  "alignment": {
+    "global": {
+      "n": 1149824,
+      "mean": 0.5602917671203613,
+      "std": 0.09589862078428268,
+      "median": 0.5765174627304077,
+      "frac_gt_tau": 0.7926639318466187,
+      "frac_low": 0.0001791578542906791,
+      "tau": 0.5,
+      "low_tau": 0.0
+    },
+    "local": {
+      "n": 1149824,
+      "mean": 0.6110536456108093,
+      "std": 0.08093351125717163,
+      "median": 0.6175808906555176,
+      "frac_gt_tau": 0.9182405471801758,
+      "frac_low": 1.739396611810662e-05,
+      "tau": 0.5,
+      "low_tau": 0.0
+    }
+  },
+  "concentration": {
+    "global": 0.5617038011550903,
+    "local_mean": 0.6321030580683719,
+    "per_cluster": [
+      0.6616123302327332,
+      0.6657274575274303,
+      0.6227187174657308,
+      0.6778971645719685,
+      0.5491399710204531,
+      0.590653753660314,
+      0.5936856905640221,
+      0.645707709658882,
+      0.7119023709702611,
+      0.5826559373189935,
+      0.696682939066262,
+      0.5868526547634115
+    ]
+  },
+  "pairwise_local_directions": {
+    "mean_offdiag": 0.7623663544654846,
+    "median_offdiag": 0.7848668098449707,
+    "min_offdiag": 0.5130878686904907,
+    "max_offdiag": 0.9420360326766968,
+    "cosine_to_global": [
+      0.8275600075721741,
+      0.9119745492935181,
+      0.9693575501441956,
+      0.9265450835227966,
+      0.9073182344436646,
+      0.9221063852310181,
+      0.9355296492576599,
+      0.9354572296142578,
+      0.6661545634269714,
+      0.7115616202354431,
+      0.8732107877731323,
+      0.957089364528656
+    ]
+  },
+  "per_cluster": [
+    {
+      "cluster_id": 0,
+      "n": 70307,
+      "alignment_to_global_mean": 0.5509423613548279,
+      "alignment_to_local_mean": 0.6604111194610596,
+      "concentration": 0.6616123302327332
+    },
+    {
+      "cluster_id": 1,
+      "n": 60684,
+      "alignment_to_global_mean": 0.6058897972106934,
+      "alignment_to_local_mean": 0.6661967635154724,
+      "concentration": 0.6657274575274303
+    },
+    {
+      "cluster_id": 2,
+      "n": 210232,
+      "alignment_to_global_mean": 0.601993978023529,
+      "alignment_to_local_mean": 0.6237252950668335,
+      "concentration": 0.6227187174657308
+    },
+    {
+      "cluster_id": 3,
+      "n": 100543,
+      "alignment_to_global_mean": 0.6341571807861328,
+      "alignment_to_local_mean": 0.6819789409637451,
+      "concentration": 0.6778971645719685
+    },
+    {
+      "cluster_id": 4,
+      "n": 202470,
+      "alignment_to_global_mean": 0.5060905814170837,
+      "alignment_to_local_mean": 0.5519937872886658,
+      "concentration": 0.5491399710204531
+    },
+    {
+      "cluster_id": 5,
+      "n": 43542,
+      "alignment_to_global_mean": 0.5249078869819641,
+      "alignment_to_local_mean": 0.5866971611976624,
+      "concentration": 0.590653753660314
+    },
+    {
+      "cluster_id": 6,
+      "n": 113000,
+      "alignment_to_global_mean": 0.5606237649917603,
+      "alignment_to_local_mean": 0.5966265201568604,
+      "concentration": 0.5936856905640221
+    },
+    {
+      "cluster_id": 7,
+      "n": 76294,
+      "alignment_to_global_mean": 0.6108498573303223,
+      "alignment_to_local_mean": 0.6459182500839233,
+      "concentration": 0.645707709658882
+    },
+    {
+      "cluster_id": 8,
+      "n": 1757,
+      "alignment_to_global_mean": 0.6139377355575562,
+      "alignment_to_local_mean": 0.6411085724830627,
+      "concentration": 0.7119023709702611
+    },
+    {
+      "cluster_id": 9,
+      "n": 91022,
+      "alignment_to_global_mean": 0.43825075030326843,
+      "alignment_to_local_mean": 0.5871158242225647,
+      "concentration": 0.5826559373189935
+    },
+    {
+      "cluster_id": 10,
+      "n": 16844,
+      "alignment_to_global_mean": 0.6122075915336609,
+      "alignment_to_local_mean": 0.6963608860969543,
+      "concentration": 0.696682939066262
+    },
+    {
+      "cluster_id": 11,
+      "n": 163129,
+      "alignment_to_global_mean": 0.5630881786346436,
+      "alignment_to_local_mean": 0.5869395136833191,
+      "concentration": 0.5868526547634115
+    }
+  ],
+  "population": "all",
+  "bank_path": "/root/myproject/DLM_Steering_Remasking/outputs/ct_csd_llada_m12/ct_csd_bank.pt",
+  "note": "Concentration ratios are computed from extracted token displacements."
+}

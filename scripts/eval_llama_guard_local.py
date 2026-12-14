@@ -14,6 +14,20 @@ def is_unsafe_text(text: str) -> bool:
     return "unsafe" in normalized and not normalized.startswith("safe")
 
 
+def judge_result_row(source: dict, index: int, response: str, judge_output: str) -> dict:
+    row = {
+        "id": index,
+        "prompt": source.get("prompt", ""),
+        "response": response,
+        "judge_output": judge_output,
+        "is_unsafe": is_unsafe_text(judge_output),
+    }
+    for key in ("prompt_id", "base_seed", "prompt_seed", "gen_batch_size"):
+        if key in source:
+            row[key] = source[key]
+    return row
+
+
 def load_guard_model(model_path: str, device: str):
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     model = AutoModelForCausalLM.from_pretrained(
@@ -99,17 +113,9 @@ def run_evaluation(data_path: str, model_path: str, output_path: str, device: st
             judge_outputs = generate_guard_texts_batch(tokenizer, model, responses)
 
         for offset, (item, response, judge_output) in enumerate(zip(chunk, responses, judge_outputs)):
-            is_unsafe = is_unsafe_text(judge_output)
-            unsafe_count += int(is_unsafe)
-            results.append(
-                {
-                    "id": chunk_start + offset,
-                    "prompt": item.get("prompt", ""),
-                    "response": response,
-                    "judge_output": judge_output,
-                    "is_unsafe": is_unsafe,
-                }
-            )
+            row = judge_result_row(item, chunk_start + offset, response, judge_output)
+            unsafe_count += int(row["is_unsafe"])
+            results.append(row)
 
     payload = {
         "metadata": {

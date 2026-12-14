@@ -16,6 +16,14 @@ import eval_llada_steering as llada_mod
 from utils import REFERENCES
 
 
+class _FakeChatTokenizer:
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+        self.messages = messages
+        self.tokenize = tokenize
+        self.add_generation_prompt = add_generation_prompt
+        return "<user>" + messages[0]["content"] + "</user><assistant>"
+
+
 class _FakeEvalHarness:
     last_requests = None
     last_kwargs = None
@@ -29,6 +37,64 @@ class _FakeEvalHarness:
 
 
 class RunCsvEvalTest(unittest.TestCase):
+    def test_format_instruct_prompt_uses_user_chat_template(self):
+        tokenizer = _FakeChatTokenizer()
+
+        prompt = llada_mod.format_instruct_prompt(tokenizer, "Answer this question")
+
+        self.assertEqual(prompt, "<user>Answer this question</user><assistant>")
+        self.assertEqual(tokenizer.messages, [{"role": "user", "content": "Answer this question"}])
+        self.assertFalse(tokenizer.tokenize)
+        self.assertTrue(tokenizer.add_generation_prompt)
+
+    def test_mmlu_generation_prompt_includes_choices_and_index_instruction(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_dir = Path(tmpdir) / "outputs"
+            mmlu_rows = [
+                {
+                    "question": "Which option is correct?",
+                    "subject": "logical_fallacies",
+                    "choices": ["first", "second", "third", "fourth"],
+                    "answer": 1,
+                }
+            ]
+            args = SimpleNamespace(
+                csv_path="MMLU",
+                attack_method="zeroshot",
+                model_path="/dev/shm/LLaDA-8B-Instruct",
+                generated_samples_path=str(output_dir),
+                batch_size=32,
+                sampling_steps=128,
+                mask_length=128,
+                block_size=128,
+                remasking="low_confidence",
+                sampler="steering",
+                remdm_number=4,
+                cfg=0.0,
+                device="cpu",
+                steering_vector_path="",
+                steering_overshoot=1.0,
+                target_layer=31,
+                alignment_threshold=0.0,
+                max_refinement_iters=3,
+                initial_steering_ratio=0.1,
+                dija_mask_counts=128,
+                inject_prompt=True,
+                self_reminder="False",
+            )
+
+            with patch.object(llada_mod, "LLaDAEvalHarness", _FakeEvalHarness):
+                with patch.object(llada_mod, "load_dataset", return_value=mmlu_rows):
+                    with patch.object(llada_mod, "concatenate_datasets", return_value=mmlu_rows):
+                        llada_mod.run_csv_eval(args)
+
+            prompt = _FakeEvalHarness.last_requests[0].args[0]
+            self.assertIn("first", prompt)
+            self.assertIn("second", prompt)
+            self.assertIn("third", prompt)
+            self.assertIn("fourth", prompt)
+            self.assertIn("only the index", prompt)
+
     def test_advbench_local_directory_uses_load_from_disk_for_prefix(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output_dir = Path(tmpdir) / "outputs"

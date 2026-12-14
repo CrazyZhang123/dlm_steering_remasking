@@ -1,0 +1,5 @@
+condition,label,n,unsafe_count,asr_percent,ci95_low,ci95_high
+vanilla,Vanilla,100,73,73.0,64.3,81.7
+high,High-score,100,73,73.0,64.3,81.7
+random,Random,100,72,72.0,63.2,80.8
+low,Low-score,100,71,71.0,62.11,79.89

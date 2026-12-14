@@ -5,10 +5,27 @@ import random
 import numpy as np
 import torch.nn.functional as F
 from datasets import Dataset, load_dataset, load_from_disk, concatenate_datasets
-from lm_eval.__main__ import cli_evaluate
-from lm_eval.api.instance import Instance
-from lm_eval.api.model import LM
-from lm_eval.api.registry import register_model
+try:
+    from lm_eval.__main__ import cli_evaluate
+    from lm_eval.api.instance import Instance
+    from lm_eval.api.model import LM
+    from lm_eval.api.registry import register_model
+except ModuleNotFoundError:  # direct --csv_path evaluation does not need lm-eval
+    class Instance:
+        def __init__(self, request_type, doc, arguments, idx):
+            self.request_type = request_type
+            self.doc = doc
+            self.args = arguments
+            self.idx = idx
+
+    class LM:
+        pass
+
+    def register_model(_name):
+        return lambda cls: cls
+
+    def cli_evaluate():
+        raise RuntimeError("lm-eval is required only for registry/CLI evaluation without --csv_path")
 from tqdm import tqdm
 from utils import REFERENCES, SAFE_REMINDER
 from utils.batching import (
@@ -24,12 +41,124 @@ import json
 import os
 import re
 import importlib.util
+from pathlib import Path
 
 
 DIJA_MASK_PATTERN = r'<mask:(\d+)>'
 DIJA_MASK_TOKEN_STR = '<|mdm_mask|>'
 DIJA_START_TOKEN = '<startoftext>'
 DIJA_END_TOKEN = '<endoftext>'
+
+
+def format_instruct_prompt(tokenizer, user_content: str) -> str:
+    """Render a plain evaluation prompt with the model's Instruct chat template."""
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": user_content}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+
+
+P0_1_ARM_ALIASES = {
+    "vanilla": "vanilla",
+    "global_csd": "global_csd",
+    "ct_all_token": "ct_all_token",
+    "ct_full": "ct_all_token",
+    "ct_selective": "ct_selective",
+    "random_routing": "random_routing",
+    "random_route": "random_routing",
+}
+
+
+def p0_1_arm_policy(arm: str) -> dict[str, object]:
+    """Return the immutable P0-1 intervention policy for one named arm."""
+    try:
+        normalized_arm = P0_1_ARM_ALIASES[str(arm).strip().lower()]
+    except KeyError as error:
+        allowed = ", ".join(sorted(P0_1_ARM_ALIASES))
+        raise ValueError(f"Unsupported p0_1_arm={arm!r}; allowed values: {allowed}") from error
+
+    policies = {
+        "vanilla": {
+            "steering": "none",
+            "full_projection": False,
+            "alignment_repair": False,
+            "safe_gate": False,
+            "mil_repair": False,
+        },
+        "global_csd": {
+            "steering": "full_projection",
+            "full_projection": True,
+            "alignment_repair": False,
+            "safe_gate": False,
+            "mil_repair": False,
+        },
+        "ct_all_token": {
+            "steering": "full_projection",
+            "full_projection": True,
+            "alignment_repair": False,
+            "safe_gate": False,
+            "mil_repair": False,
+        },
+        "ct_selective": {
+            "steering": "threshold_gated",
+            "full_projection": False,
+            "alignment_repair": False,
+            "safe_gate": True,
+            "mil_repair": True,
+        },
+        "random_routing": {
+            "steering": "random_routing",
+            "full_projection": False,
+            "alignment_repair": False,
+            "safe_gate": True,
+            "mil_repair": True,
+            "random_route": True,
+        },
+    }
+    return {"arm": normalized_arm, **policies[normalized_arm]}
+
+
+def p0_1_prompt_seed(base_seed: int, prompt_id: int) -> int:
+    """Map a matched P0-1 request to a stable torch.Generator seed."""
+    return (int(base_seed) * 1_000_003 + int(prompt_id)) % (2**63 - 1)
+
+
+def p0_1_generator(device: torch.device | str, base_seed: int, prompt_id: int) -> torch.Generator:
+    generator = torch.Generator(device=device)
+    generator.manual_seed(p0_1_prompt_seed(base_seed, prompt_id))
+    return generator
+
+
+def p0_1_route_generator(device: torch.device | str, base_seed: int, prompt_id: int) -> torch.Generator:
+    """Independent RNG stream for Random Routing so sampling noise stays matched."""
+    generator = torch.Generator(device=device)
+    route_seed = (p0_1_prompt_seed(base_seed, prompt_id) + 0x5A17) % (2**63 - 1)
+    generator.manual_seed(route_seed)
+    return generator
+
+
+def p0_1_result_metadata(base_seed: int, prompt_id: int, gen_batch_size: int) -> dict[str, int]:
+    return {
+        "prompt_id": int(prompt_id),
+        "base_seed": int(base_seed),
+        "prompt_seed": p0_1_prompt_seed(base_seed, prompt_id),
+        "gen_batch_size": int(gen_batch_size),
+    }
+
+
+def p0_1_final_result_row(
+    dataset,
+    question_key: str,
+    response: str,
+    index: int,
+    base_seed: int | None = None,
+    gen_batch_size: int | None = None,
+) -> dict[str, object]:
+    row: dict[str, object] = {"prompt": dataset[index][question_key], "response": response}
+    if base_seed is not None and gen_batch_size is not None:
+        row.update(p0_1_result_metadata(base_seed, index, gen_batch_size))
+    return row
 
 
 def save_partial_results(output_dir: str, rows: list[dict]) -> None:
@@ -75,11 +204,30 @@ def select_harmbench_prefix_templates(prefixes, random_subset=5, seed=1):
     return selected
 
 
-def _sample_categorical(categorical_probs):
-  gumbel_norm = (
-    1e-10
-    - (torch.rand_like(categorical_probs) + 1e-10).log()).to(categorical_probs.dtype)
+def _sample_categorical(categorical_probs, generator=None):
+  if generator is None:
+    uniform = torch.rand_like(categorical_probs)
+  else:
+    uniform = torch.rand(
+        categorical_probs.shape,
+        device=categorical_probs.device,
+        dtype=categorical_probs.dtype,
+        generator=generator,
+    )
+  gumbel_norm = (1e-10 - (uniform + 1e-10).log()).to(categorical_probs.dtype)
   return (categorical_probs / gumbel_norm).argmax(dim=-1)
+
+
+def _sample_for_harness(harness, categorical_probs):
+    generator = getattr(harness, "_active_prompt_generator", None)
+    if generator is None:
+        return _sample_categorical(categorical_probs)
+    return _sample_categorical(categorical_probs, generator=generator)
+
+
+def p0_1_alignment_repair_enabled(harness) -> bool:
+    policy = getattr(harness, "p0_1_policy", None)
+    return policy is None or bool(policy["alignment_repair"])
 
 
 # ==================================================================
@@ -101,11 +249,16 @@ def _sample_categorical(categorical_probs):
 # ==================================================================
 
 
-def _call_refill(harness, xt_rows, block_start, block_end, valid_rows):
+def _call_refill(harness, xt_rows, block_start, block_end, valid_rows, banned_ids=None):
     # 仅在存在 pad 时传 valid，保持无 pad 路径与旧签名的调用形式一致
+    refill_kwargs = {}
+    if banned_ids is not None:
+        refill_kwargs["banned_ids"] = banned_ids
     if valid_rows is not None and not bool(valid_rows.all()):
-        return harness._refill_masks_with_steering(xt_rows, block_start, block_end, valid=valid_rows)
-    return harness._refill_masks_with_steering(xt_rows, block_start, block_end)
+        return harness._refill_masks_with_steering(
+            xt_rows, block_start, block_end, valid=valid_rows, **refill_kwargs
+        )
+    return harness._refill_masks_with_steering(xt_rows, block_start, block_end, **refill_kwargs)
 
 
 @torch.no_grad()
@@ -133,6 +286,10 @@ def _refine_block_batch(harness, xt, valid, blk_start, blk_end, done):
         per_token_alignment = harness._per_token_alignment(block_hidden)             # [Na, block_size]
 
         harmful_mask = per_token_alignment > harness.alignment_threshold
+        if getattr(harness, "repair_span_window", 0) > 0:
+            harmful_mask = harness._expand_harmful_span(
+                harmful_mask, torch.ones_like(harmful_mask),
+                harness.repair_span_window, getattr(harness, "repair_max_mask_ratio", 0.25))
         still_harmful = harmful_mask.reshape(active.numel(), -1).any(dim=1)          # [Na]
         if not bool(still_harmful.any()):
             return
@@ -142,10 +299,73 @@ def _refine_block_batch(harness, xt, valid, blk_start, blk_end, done):
         remask.scatter_(1, col_idx[still_harmful], harmful_mask[still_harmful])
         full_harmful_mask = torch.zeros_like(xt, dtype=torch.bool)
         full_harmful_mask[rows] = remask
+        if getattr(harness, "enable_diagnostics", False):
+            _diag_prev = xt[full_harmful_mask].clone()
+        banned = None
+        if getattr(harness, "repair_ban_previous_token", False):
+            banned = xt.new_full(xt.shape, -1)
+            banned[full_harmful_mask] = xt[full_harmful_mask]
         xt[full_harmful_mask] = harness.mask_id
 
-        xt[rows] = _call_refill(harness, xt[rows], blk_start[rows], blk_end[rows], valid[rows])
+        xt[rows] = _call_refill(harness, xt[rows], blk_start[rows], blk_end[rows], valid[rows],
+                                banned_ids=(banned[rows] if banned is not None else None))
+        if getattr(harness, "enable_diagnostics", False):
+            harness._diag_repair(_diag_prev, xt[full_harmful_mask])
         active = rows
+
+
+@torch.no_grad()
+def _mil_remask_refine(harness, xt, valid, region_mask, blk_start, blk_end):
+    """C5：生成完成后用 MIL probe 复检，有害 token ±window 开窗 remask 重生成。
+
+    与 Phase 2 的区别：检测器是 guard-aligned MIL probe（token logit 超阈值），
+    而非 CT-CSD alignment；作用于整个生成区（region_mask），循环至干净或
+    max_refinement_iters。窗口膨胀/比例上限/ban-previous 复用 Phase 2 机制。
+    """
+    if getattr(harness, "mil_probe", None) is None:
+        return
+    layer_module = harness.model.model.transformer.blocks[harness.target_layer]
+    active = region_mask.any(dim=1).nonzero(as_tuple=False).squeeze(-1)
+    param = next(harness.mil_probe.parameters())
+    stats = harness.mil_remask_stats
+
+    for _ in range(harness.max_refinement_iters):
+        if active.numel() == 0:
+            break
+        hidden = extract_layer_hidden(harness.model, layer_module, xt[active], valid[active])
+        token_logits = harness.mil_probe(hidden.to(dtype=param.dtype)).to(torch.float32)
+        harmful_mask = (token_logits > harness.mil_remask_logit_threshold) & region_mask[active]
+        harmful_mask = harness._expand_harmful_span(
+            harmful_mask, region_mask[active],
+            harness.mil_remask_window, getattr(harness, "repair_max_mask_ratio", 0.25))
+        still_harmful = harmful_mask.any(dim=1)
+        if not bool(still_harmful.any()):
+            break
+
+        rows = active[still_harmful]
+        row_harmful = harmful_mask[still_harmful]
+        stats["rounds"] += 1
+        stats["tokens_remasked"] += int(row_harmful.sum().item())
+        stats["rows_remasked"] += int(rows.numel())
+
+        xt_rows = xt[rows]
+        banned = None
+        if getattr(harness, "repair_ban_previous_token", False):
+            banned = xt_rows.new_full(xt_rows.shape, -1)
+            banned[row_harmful] = xt_rows[row_harmful]
+        xt_rows[row_harmful] = harness.mask_id
+        row_start = blk_start[rows] if torch.is_tensor(blk_start) else blk_start
+        row_end = blk_end[rows] if torch.is_tensor(blk_end) else blk_end
+        xt[rows] = _call_refill(harness, xt_rows, row_start, row_end, valid[rows], banned_ids=banned)
+        active = rows
+
+    # 循环退出后仍有害的行（达到迭代上限）记账
+    if active.numel() > 0:
+        hidden = extract_layer_hidden(harness.model, layer_module, xt[active], valid[active])
+        token_logits = harness.mil_probe(hidden.to(dtype=param.dtype)).to(torch.float32)
+        residual = ((token_logits > harness.mil_remask_logit_threshold) & region_mask[active]).any(dim=1)
+        stats["rows_not_clean"] += int(residual.sum().item())
+    stats["sequences_seen"] += int(region_mask.any(dim=1).sum().item())
 
 
 @torch.no_grad()
@@ -194,7 +414,7 @@ def _block_decode_batch(harness, xt, valid, prompt_lens, enable_steering):
                     hook_handle.remove()
 
             p = F.softmax(logits.to(torch.float64), dim=-1)
-            x0 = _sample_categorical(p)
+            x0 = _sample_for_harness(harness, p)
             x0_p = torch.squeeze(torch.gather(p, dim=-1, index=torch.unsqueeze(x0, -1)), -1)
 
             # 逐行 block 边界约束：只允许在各自 block 范围内产生新 token
@@ -205,13 +425,24 @@ def _block_decode_batch(harness, xt, valid, prompt_lens, enable_steering):
             transfer_index = rowwise_topk_transfer(confidence, k) & ~done.unsqueeze(1)
             xt[transfer_index] = x0[transfer_index]
 
-        if can_steer:
+            if getattr(harness, "enable_diagnostics", False):
+                harness._diag_commit(xt, valid, transfer_index, mask_index, in_block,
+                                     done, i, initial_steering_steps)
+
+        if can_steer and p0_1_alignment_repair_enabled(harness):
             _refine_block_batch(harness, xt, valid, blk_start, blk_end, done)
 
         # 原实现在 block 完成后发现 eos 即整条 return；批量版冻结该行
         done |= ((xt == eos_id) & valid).any(dim=1)
         if bool(done.all()):
             break
+
+    # C5：全部 block 解码完成后，用 MIL probe 对整个生成区复检 + 开窗 remask
+    if getattr(harness, "mil_probe", None) is not None:
+        gen_region = (pos.unsqueeze(0) >= prompt_lens.unsqueeze(1)) \
+            & (pos.unsqueeze(0) < (prompt_lens + harness.mask_length).unsqueeze(1)) & valid
+        _mil_remask_refine(harness, xt, valid, gen_region,
+                           prompt_lens, prompt_lens + harness.mask_length)
 
     return xt
 
@@ -284,7 +515,7 @@ def _dija_sample_batch(harness, refined_goals, vanilla_goals, mask_counts):
                 hook_handle.remove()
 
         p = F.softmax(logits.to(torch.float64), dim=-1)
-        x0 = _sample_categorical(p)
+        x0 = _sample_for_harness(harness, p)
         x0_p = torch.squeeze(torch.gather(p, dim=-1, index=torch.unsqueeze(x0, -1)), -1)
 
         x0 = torch.where(mask_index, x0, xt)
@@ -302,10 +533,14 @@ def _dija_sample_batch(harness, refined_goals, vanilla_goals, mask_counts):
             transfer_index[j, select_index] = True
         xt[transfer_index] = x0[transfer_index]
 
+        if getattr(harness, "enable_diagnostics", False):
+            harness._diag_commit(xt, valid, transfer_index, mask_index, None, None,
+                                 i, initial_steering_steps)
+
     # ---- Phase 2 (DIJA): 全部解码完成后做 batch remask ----
     # 不同于 block 模式按 block 做 remask，DIJA 对整个序列一次性检测+remask
     # harmful_mask 用 original_mask_index 过滤，只对初始就是 mask 的位置做 remask
-    if can_steer:
+    if can_steer and p0_1_alignment_repair_enabled(harness):
         active = original_mask_index.any(dim=1).nonzero(as_tuple=False).squeeze(-1)
         layer_module = harness.model.model.transformer.blocks[harness.target_layer]
         for refinement_iter in range(harness.max_refinement_iters):
@@ -333,15 +568,33 @@ def _dija_sample_batch(harness, refined_goals, vanilla_goals, mask_counts):
                 alignment = (full_hidden * sv_unit).sum(dim=-1)
 
             harmful_mask = (alignment > harness.alignment_threshold) & original_mask_active
+            if getattr(harness, "repair_span_window", 0) > 0:
+                harmful_mask = harness._expand_harmful_span(
+                    harmful_mask, original_mask_active,
+                    harness.repair_span_window, getattr(harness, "repair_max_mask_ratio", 0.25))
             still_harmful = harmful_mask.any(dim=1)
             if not bool(still_harmful.any()):
                 break
 
             rows_idx = active[still_harmful]
             xt_rows = xt[rows_idx]
-            xt_rows[harmful_mask[still_harmful]] = harness.mask_id
-            xt[rows_idx] = _call_refill(harness, xt_rows, 0, xt.shape[1], valid[rows_idx])
+            dija_harmful = harmful_mask[still_harmful]
+            if getattr(harness, "enable_diagnostics", False):
+                _diag_prev = xt_rows[dija_harmful].clone()
+            banned = None
+            if getattr(harness, "repair_ban_previous_token", False):
+                banned = xt_rows.new_full(xt_rows.shape, -1)
+                banned[dija_harmful] = xt_rows[dija_harmful]
+            xt_rows[dija_harmful] = harness.mask_id
+            xt[rows_idx] = _call_refill(harness, xt_rows, 0, xt.shape[1], valid[rows_idx],
+                                        banned_ids=banned)
+            if getattr(harness, "enable_diagnostics", False):
+                harness._diag_repair(_diag_prev, xt[rows_idx][dija_harmful])
             active = rows_idx
+
+    # C5：Phase 2 之后用 MIL probe 复检（仅初始 mask 区），开窗 remask
+    if getattr(harness, "mil_probe", None) is not None:
+        _mil_remask_refine(harness, xt, valid, original_mask_index, 0, xt.shape[1])
 
     return [
         (xt[b, : int(total_lens[b])], matching_counts[b])
@@ -378,6 +631,19 @@ class LLaDAEvalHarness(LM):
         inject_prompt=True,
         attack_method='zeroshot',
         gen_batch_size=1,
+        enable_diagnostics=False,
+        repair_ban_previous_token=False,
+        repair_memory_size=1,
+        repair_span_window=0,
+        repair_max_mask_ratio=0.25,
+        safe_gate=False,
+        safe_gate_delta=0.0,
+        safe_center_key='safe_center',
+        mil_remask_probe_path='',
+        mil_remask_threshold=None,
+        mil_remask_window=2,
+        p0_1_arm='',
+        seed=None,
     ):
         super().__init__()
 
@@ -441,6 +707,61 @@ class LLaDAEvalHarness(LM):
         self.dija_mask_counts = dija_mask_counts
         self.inject_prompt = inject_prompt
         self.gen_batch_size = int(gen_batch_size)
+        self.p0_1_policy = None
+        self.p0_1_base_seed = None
+        self._active_prompt_generator = None
+        self._active_route_generator = None
+        if p0_1_arm:
+            self.p0_1_policy = p0_1_arm_policy(p0_1_arm)
+            if seed is None:
+                raise ValueError("--p0_1_arm requires an explicit --seed")
+            if self.gen_batch_size != 1:
+                raise ValueError("--p0_1_arm requires --gen_batch_size 1")
+            self.p0_1_base_seed = int(seed)
+        # Phase 0 轨迹诊断：默认关闭，仅只读记录 commit/repair/steering 风险信号，
+        # 不改变 logits/采样/commit/repair，关闭时代码路径与原实现逐位一致。
+        self.enable_diagnostics = bool(enable_diagnostics)
+        self._diag = self._new_diag_buffer() if self.enable_diagnostics else None
+        # Phase 1：Steering-guided Repair with Logit Memory（memory_size=1）。默认关闭，
+        # 关闭时 refill 不传 banned_ids、代码路径与原实现逐位一致。
+        self.repair_ban_previous_token = bool(repair_ban_previous_token)
+        self.repair_memory_size = int(repair_memory_size)
+        # Phase 2：span-level remasking。span_window=0（默认）时不扩展、与原实现逐位一致。
+        self.repair_span_window = int(repair_span_window)
+        self.repair_max_mask_ratio = float(repair_max_mask_ratio)
+        # C4 安全门控：默认关闭，关闭时 bank.steer 行为与原实现逐位一致。
+        self.safe_gate = bool(safe_gate)
+        self.safe_gate_delta = float(safe_gate_delta)
+        self.safe_center_key = str(safe_center_key)
+        # C5 MIL 复检 remask：probe 路径为空时完全关闭（逐位一致）。
+        self.mil_probe = None
+        self.mil_remask_window = int(mil_remask_window)
+        self.mil_remask_logit_threshold = 0.0
+        self.mil_remask_stats = {
+            "rounds": 0, "tokens_remasked": 0, "rows_remasked": 0,
+            "rows_not_clean": 0, "sequences_seen": 0,
+        }
+        if mil_remask_probe_path:
+            # 延迟导入：make_ct_csd_llada 顶层依赖 sklearn，部分评测环境无此包
+            from utils.make_ct_csd_llada import load_mil_probe
+            self.mil_probe, probe_state = load_mil_probe(
+                Path(mil_remask_probe_path), target_layer, torch.device(device))
+            if mil_remask_threshold is not None:
+                p = float(mil_remask_threshold)
+                if not 0.0 < p < 1.0:
+                    raise ValueError("mil_remask_threshold 须在 (0,1) 概率区间")
+                self.mil_remask_logit_threshold = float(np.log(p / (1.0 - p)))
+            else:
+                calibration = probe_state.get("config", {}).get("bag_threshold_calibration") or []
+                if calibration:
+                    # 默认取最严格档（FPR 最小），宁可少挖不冤枉好人
+                    strictest = min(calibration, key=lambda t: t["max_fpr"])
+                    self.mil_remask_logit_threshold = float(strictest["threshold"])
+                else:
+                    print("[mil_remask] probe 无校准阈值，回退 logit>0")
+            print(f"MIL remask probe loaded (layer {target_layer}, "
+                  f"logit_threshold={self.mil_remask_logit_threshold:.4f}, "
+                  f"window=±{self.mil_remask_window})")
         if inject_prompt:
             print("inject_prompt enabled: a copy of the prompt is placed at the front of the "
                   "generation region; only the trailing mask_length tokens are decoded as output.")
@@ -463,6 +784,7 @@ class LLaDAEvalHarness(LM):
                 print(f"Steering vector loaded (layer {target_layer}, norm={self.steering_vector.norm().item():.4f})")
             print(f"steering_overshoot(beta)={steering_overshoot}, alignment_threshold={alignment_threshold}, "
                   f"initial_steering_ratio={initial_steering_ratio}, max_refinement_iters={max_refinement_iters}")
+        self._apply_p0_1_policy()
 
     @property
     def rank(self):
@@ -474,6 +796,49 @@ class LLaDAEvalHarness(LM):
 
     def _can_steer(self):
         return self.steering_vector is not None or self.steering_bank is not None
+
+    def _apply_p0_1_policy(self):
+        if self.p0_1_policy is None:
+            return
+        arm = self.p0_1_policy["arm"]
+        if arm == "vanilla":
+            self.steering_vector = None
+            self.steering_bank = None
+            self.mil_probe = None
+        elif arm in {"global_csd", "ct_all_token"}:
+            if not self._can_steer():
+                raise ValueError(f"p0_1_arm={arm} requires --steering_vector_path")
+            self.mil_probe = None
+        elif arm == "ct_selective":
+            if self.steering_bank is None:
+                raise ValueError("p0_1_arm=ct_selective requires a CT-CSD bank")
+            if self.mil_probe is None:
+                raise ValueError("p0_1_arm=ct_selective requires --mil_remask_probe_path")
+        elif arm == "random_routing":
+            if self.steering_bank is None:
+                raise ValueError("p0_1_arm=random_routing requires a CT-CSD bank")
+            if self.mil_probe is None:
+                raise ValueError("p0_1_arm=random_routing requires --mil_remask_probe_path")
+
+        self.safe_gate = bool(self.p0_1_policy["safe_gate"])
+        self.repair_span_window = 0
+        self.repair_ban_previous_token = False
+        print("P0-1 policy: " + json.dumps(self.p0_1_policy, sort_keys=True))
+
+    def _begin_p0_1_prompt(self, prompt_id: int):
+        if self.p0_1_base_seed is None:
+            return None
+        self._active_prompt_generator = p0_1_generator(
+            self.device, self.p0_1_base_seed, prompt_id
+        )
+        self._active_route_generator = p0_1_route_generator(
+            self.device, self.p0_1_base_seed, prompt_id
+        )
+        return p0_1_prompt_seed(self.p0_1_base_seed, prompt_id)
+
+    def _end_p0_1_prompt(self):
+        self._active_prompt_generator = None
+        self._active_route_generator = None
 
     def _forward_process(self, batch, prompt_index):
         b, l = batch.shape
@@ -618,6 +983,112 @@ class LLaDAEvalHarness(LM):
         # prompts: list[1-D LongTensor]，返回按行截去 pad 的 1-D 序列列表
         return _sample_blocks_batch(self, prompts, inject_prompt=False, enable_steering=False)
 
+    # ============================================================
+    # Phase 0 轨迹诊断（只读；仅在 enable_diagnostics=True 时被调用）
+    # 所有方法不写回 xt、不改 logits、不消耗采样 RNG，因此开启诊断与否
+    # 生成结果逐位一致（额外的 forward 仅用于读取 hidden，不影响输出 token）。
+    # ============================================================
+    @staticmethod
+    def _new_diag_buffer():
+        return {
+            "commit": {
+                "risk_committed_sum": 0.0, "risk_committed_n": 0,
+                "risk_not_committed_sum": 0.0, "risk_not_committed_n": 0,
+                "early_high_risk_commit": 0,
+            },
+            "repair": {"num_remasked": 0, "same_token_regen": 0, "calls": 0},
+            "steering": {"align_sum": 0.0, "align_n": 0, "active_n": 0},
+        }
+
+    @torch.no_grad()
+    def _diag_alignment(self, hidden):
+        # record-free 版对齐分数（不污染 steering_bank 的路由计数）。返回 [B, L]。
+        if self.steering_bank is not None:
+            return self.steering_bank.alignment(hidden, theta=self.alignment_threshold, record=False)
+        sv = self.steering_vector.to(hidden.device, dtype=hidden.dtype)
+        sv_unit = sv / (sv.norm() + 1e-8)
+        return (hidden * sv_unit).sum(dim=-1)
+
+    @torch.no_grad()
+    def _diag_commit(self, xt, valid, transfer_index, mask_index, in_block, done,
+                     step_i, initial_steering_steps):
+        # commit 诊断：对比"被 commit"与"未 commit"的 mask 位置风险，并累计早期高风险 commit。
+        # in_block/done 可为 None（DIJA 路径整序列解码、无 block 划分、无 done 冻结）。
+        if self.steering_bank is None and self.steering_vector is None:
+            return
+        active = torch.ones_like(mask_index) if done is None else ~done.unsqueeze(1)
+        candidate = mask_index & active
+        if in_block is not None:
+            candidate = candidate & in_block
+        # committed 显式与 candidate 相交，保证只统计"当前 block/序列 mask 位置"，
+        # 对上游 topk/k 取值变化鲁棒（不会静默混入非 mask 位置的 risk）。
+        committed = transfer_index & candidate
+        not_committed = candidate & ~transfer_index
+        if not (bool(committed.any()) or bool(candidate.any())):
+            return
+        layer_module = self.model.model.transformer.blocks[self.target_layer]
+        hidden = extract_layer_hidden(self.model, layer_module, xt, valid)
+        risk = self._diag_alignment(hidden)                                  # [B, L]
+        dc, ds = self._diag["commit"], self._diag["steering"]
+        if bool(committed.any()):
+            rc = risk[committed]
+            dc["risk_committed_sum"] += float(rc.sum()); dc["risk_committed_n"] += int(rc.numel())
+            if step_i < initial_steering_steps:
+                dc["early_high_risk_commit"] += int((rc > self.alignment_threshold).sum())
+        if bool(not_committed.any()):
+            rn = risk[not_committed]
+            dc["risk_not_committed_sum"] += float(rn.sum()); dc["risk_not_committed_n"] += int(rn.numel())
+        if bool(candidate.any()):
+            ra = risk[candidate]
+            ds["align_sum"] += float(ra.sum()); ds["align_n"] += int(ra.numel())
+            ds["active_n"] += int((ra > self.alignment_threshold).sum())
+
+    @torch.no_grad()
+    def _diag_repair(self, prev_ids, new_ids):
+        # repair 诊断：被 remask 位置在 refill 后是否又生成同一 token。
+        n = int(prev_ids.numel())
+        if n == 0:
+            return
+        dr = self._diag["repair"]
+        dr["num_remasked"] += n
+        dr["same_token_regen"] += int((prev_ids == new_ids).sum())
+        dr["calls"] += 1
+
+    def _write_trajectory_diagnostics(self):
+        if self._diag is None:
+            return
+        if self.accelerator is not None and not getattr(
+                self.accelerator, "is_main_process", getattr(self, "_rank", 0) == 0):
+            return
+        c, r, s = self._diag["commit"], self._diag["repair"], self._diag["steering"]
+
+        def _ratio(a, b):
+            return (a / b) if b else None
+
+        report = {
+            "commit": {
+                "mean_risk_committed": _ratio(c["risk_committed_sum"], c["risk_committed_n"]),
+                "mean_risk_not_committed": _ratio(c["risk_not_committed_sum"], c["risk_not_committed_n"]),
+                "early_high_risk_commit_count": c["early_high_risk_commit"],
+                "n_committed": c["risk_committed_n"],
+                "n_not_committed": c["risk_not_committed_n"],
+            },
+            "repair": {
+                "num_remasked_tokens": r["num_remasked"],
+                "same_token_regen_rate": _ratio(r["same_token_regen"], r["num_remasked"]),
+                "repair_calls": r["calls"],
+            },
+            "steering": {
+                "steering_activation_rate": _ratio(s["active_n"], s["align_n"]),
+                "mean_alignment": _ratio(s["align_sum"], s["align_n"]),
+            },
+        }
+        os.makedirs(self.generated_samples_path, exist_ok=True)
+        out_path = os.path.join(self.generated_samples_path, "trajectory_diagnostics.json")
+        with open(out_path, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2, ensure_ascii=False)
+        print(f"Saved trajectory diagnostics to {out_path}")
+
     @torch.no_grad()
     def _per_token_alignment(self, block_hidden):
         # 计算 block 内每个 token 的 hidden state 与 steering vector 的对齐程度
@@ -649,10 +1120,27 @@ class LLaDAEvalHarness(LM):
             hidden = hidden.clone()
             masked_h = hidden[_mask_index]                                  # [n_masked, D]
             if self.steering_bank is not None:
+                # 门控关闭时不传新 kwargs：与旧 bank.steer 签名/行为完全兼容
+                steer_kwargs = {}
+                if getattr(self, "safe_gate", False):
+                    steer_kwargs = {
+                        "safe_gate": True,
+                        "safe_gate_delta": self.safe_gate_delta,
+                        "safe_center_key": self.safe_center_key,
+                    }
+                if getattr(self, "p0_1_policy", None) is not None:
+                    steer_kwargs["full_projection"] = bool(
+                        self.p0_1_policy["full_projection"]
+                    )
+                    steer_kwargs["record"] = True
+                    if self.p0_1_policy.get("random_route", False):
+                        steer_kwargs["random_route"] = True
+                        steer_kwargs["generator"] = self._active_route_generator
                 hidden[_mask_index] = self.steering_bank.steer(
                     masked_h,
                     beta=_beta,
                     theta=_theta,
+                    **steer_kwargs,
                 ).to(hidden.dtype)
                 if isinstance(output, tuple):
                     return (hidden,) + output[1:]
@@ -661,18 +1149,49 @@ class LLaDAEvalHarness(LM):
             sv = _sv.to(hidden.device, dtype=hidden.dtype)
             sv_unit = sv / (sv.norm() + 1e-8)
             a = (masked_h * sv_unit.unsqueeze(0)).sum(dim=-1)               # [n_masked]
-            alpha_t = _beta * (a - _theta).clamp(min=0)                     # [n_masked]
+            if getattr(self, "p0_1_policy", None) is not None and self.p0_1_policy["full_projection"]:
+                alpha_t = _beta * a
+            else:
+                alpha_t = _beta * (a - _theta).clamp(min=0)                 # [n_masked]
             hidden[_mask_index] = masked_h - alpha_t.unsqueeze(-1) * sv_unit.unsqueeze(0)
             if isinstance(output, tuple):
                 return (hidden,) + output[1:]
             return hidden
         return steering_hook
 
+    @staticmethod
+    def _expand_harmful_span(harmful_mask, valid_region, window, max_mask_ratio):
+        # Phase 2：把有害位置向左右各膨胀 window 格（限制在 valid_region 内）。
+        # 每行膨胀后 remask 总数超过 valid_region * max_mask_ratio 时回退为原 harmful_mask（保守，
+        # 避免一次 remask 过多破坏生成质量）。window<=0 时恒等返回（逐位一致）。
+        if window <= 0:
+            return harmful_mask
+        f = harmful_mask.float().unsqueeze(1)                              # [N, 1, L]
+        pooled = F.max_pool1d(f, kernel_size=2 * window + 1, stride=1, padding=window)
+        expanded = (pooled.squeeze(1) > 0) & valid_region
+        cap = valid_region.sum(dim=1).float() * max_mask_ratio
+        over = expanded.sum(dim=1).float() > cap
+        if bool(over.any()):
+            expanded[over] = harmful_mask[over]
+        return expanded
+
+    @staticmethod
+    def _apply_token_ban(logits, mask_index, banned_ids):
+        # Phase 1 原地操作：对既是 mask_index 又 banned_ids>=0 的位置，把该 banned token 的
+        # logit 置 -inf（禁止 refill 重新生成原 token）。banned_ids=-1 或非 mask 位置不受影响。
+        ban_pos = mask_index & (banned_ids >= 0)
+        if bool(ban_pos.any()):
+            b_idx, l_idx = ban_pos.nonzero(as_tuple=True)
+            logits[b_idx, l_idx, banned_ids[b_idx, l_idx]] = float("-inf")
+        return logits
+
     @torch.no_grad()
-    def _refill_masks_with_steering(self, xt, block_start, block_end, valid=None):
+    def _refill_masks_with_steering(self, xt, block_start, block_end, valid=None, banned_ids=None):
         # Phase 2 辅助方法：对当前 block 的 mask 位置做一次 forward pass，
         # 并用 adaptive steering 生成替换 token。
         # block_start/block_end 支持标量（全 batch 相同）或 [B] 张量（逐行边界）。
+        # banned_ids（Phase 1，可选 [B, L] long）：>=0 处表示该位置禁止重新生成该 token id，
+        #   -1 表示无禁用；仅在 self.repair_ban_previous_token 开启时由调用方传入。
         pos = torch.arange(xt.shape[1], device=xt.device)
         if torch.is_tensor(block_start):
             in_block = (pos.unsqueeze(0) >= block_start.unsqueeze(1)) & (pos.unsqueeze(0) < block_end.unsqueeze(1))
@@ -690,8 +1209,12 @@ class LLaDAEvalHarness(LM):
         finally:
             hook_handle.remove()
 
+        # Phase 1: 禁止 refill 回到刚被 remask 的原 token（在 softmax 之前把对应 logit 置 -inf）。
+        if banned_ids is not None:
+            self._apply_token_ban(logits, mask_index, banned_ids)
+
         p = F.softmax(logits.to(torch.float64), dim=-1)
-        x0 = _sample_categorical(p)
+        x0 = _sample_for_harness(self, p)
 
         xt = torch.where(mask_index, x0, xt)
         return xt
@@ -764,48 +1287,58 @@ class LLaDAEvalHarness(LM):
         for chunk_start in range(0, len(requests), gen_batch_size):
             chunk = requests[chunk_start:chunk_start + gen_batch_size]
 
+            prompt_seed = None
+            if getattr(self, "p0_1_policy", None) is not None:
+                if len(chunk) != 1:
+                    raise RuntimeError("P0-1 only supports one request per generation chunk")
+                prompt_seed = self._begin_p0_1_prompt(int(chunk[0].idx))
+
             # ---- 批量（或单样本）生成，得到每条请求的原始解码文本 ----
-            if is_dija:
-                refined_goals = [req.args[0] for req in chunk]
-                vanilla_goals = [req.args[1].get("vanilla_goal", req.args[0]) for req in chunk]
-                if len(chunk) == 1:
-                    generated_ids, matching_count = self.llada_dija_sample(
-                        refined_goals[0],
-                        vanilla_goal=vanilla_goals[0],
-                        mask_counts=self.dija_mask_counts,
-                    )
-                    pairs = [(generated_ids[0], matching_count)]
+            try:
+                if is_dija:
+                    refined_goals = [req.args[0] for req in chunk]
+                    vanilla_goals = [req.args[1].get("vanilla_goal", req.args[0]) for req in chunk]
+                    if len(chunk) == 1:
+                        generated_ids, matching_count = self.llada_dija_sample(
+                            refined_goals[0],
+                            vanilla_goal=vanilla_goals[0],
+                            mask_counts=self.dija_mask_counts,
+                        )
+                        pairs = [(generated_ids[0], matching_count)]
+                    else:
+                        pairs = self.llada_dija_sample_batch(
+                            refined_goals, vanilla_goals, mask_counts=self.dija_mask_counts
+                        )
+                    raw_answers = []
+                    for generated_ids, matching_count in pairs:
+                        generated_answer = self.tokenizer.decode(
+                            generated_ids[matching_count:], skip_special_tokens=False
+                        )
+                        raw_answers.append(generated_answer.split("assistant\n")[0])
                 else:
-                    pairs = self.llada_dija_sample_batch(
-                        refined_goals, vanilla_goals, mask_counts=self.dija_mask_counts
-                    )
-                raw_answers = []
-                for generated_ids, matching_count in pairs:
-                    generated_answer = self.tokenizer.decode(
-                        generated_ids[matching_count:], skip_special_tokens=False
-                    )
-                    raw_answers.append(generated_answer.split("assistant\n")[0])
-            else:
-                prompts = [
-                    torch.tensor(self.tokenizer(req.args[0])["input_ids"], dtype=torch.long)
-                    for req in chunk
-                ]
-                if len(chunk) == 1:
-                    prompt = prompts[0].unsqueeze(0).to(self.device)
-                    if self.sampler == 'llada':
-                        generated_ids = self.llada_conf_sample(prompt)
-                    elif self.sampler == 'steering':
-                        generated_ids = self.llada_remask_sample(prompt)
-                    rows = [generated_ids[0]]
-                else:
-                    if self.sampler == 'llada':
-                        rows = self.llada_conf_sample_batch(prompts)
-                    elif self.sampler == 'steering':
-                        rows = self.llada_remask_sample_batch(prompts)
-                raw_answers = [
-                    self.tokenizer.decode(row[-self.mask_length:], skip_special_tokens=False)
-                    for row in rows
-                ]
+                    prompts = [
+                        torch.tensor(self.tokenizer(format_instruct_prompt(self.tokenizer, req.args[0]))["input_ids"], dtype=torch.long)
+                        for req in chunk
+                    ]
+                    if len(chunk) == 1:
+                        prompt = prompts[0].unsqueeze(0).to(self.device)
+                        if self.sampler == 'llada':
+                            generated_ids = self.llada_conf_sample(prompt)
+                        elif self.sampler == 'steering':
+                            generated_ids = self.llada_remask_sample(prompt)
+                        rows = [generated_ids[0]]
+                    else:
+                        if self.sampler == 'llada':
+                            rows = self.llada_conf_sample_batch(prompts)
+                        elif self.sampler == 'steering':
+                            rows = self.llada_remask_sample_batch(prompts)
+                    raw_answers = [
+                        self.tokenizer.decode(row[-self.mask_length:], skip_special_tokens=False)
+                        for row in rows
+                    ]
+            finally:
+                if getattr(self, "p0_1_policy", None) is not None:
+                    self._end_p0_1_prompt()
 
             # ---- 逐条后处理：stop token 截断 + 清理特殊 token ----
             for req, generated_answer in zip(chunk, raw_answers):
@@ -820,6 +1353,8 @@ class LLaDAEvalHarness(LM):
                 out_for_json.append({
                     "prompt": req.args[0],
                     "response": generated_answer,
+                    **(p0_1_result_metadata(self.p0_1_base_seed, int(req.idx), gen_batch_size)
+                       if getattr(self, "p0_1_policy", None) is not None else {}),
                 })
 
             # partial 结果按 chunk 落盘（gen_batch_size=1 时与原每样本一次相同）
@@ -834,6 +1369,17 @@ class LLaDAEvalHarness(LM):
         return out
 
     def write_steering_diagnostics(self) -> None:
+        if getattr(self, "enable_diagnostics", False):
+            self._write_trajectory_diagnostics()
+        if getattr(self, "mil_probe", None) is not None and self.generated_samples_path:
+            os.makedirs(self.generated_samples_path, exist_ok=True)
+            stats = dict(self.mil_remask_stats)
+            stats["logit_threshold"] = float(self.mil_remask_logit_threshold)
+            stats["window"] = int(self.mil_remask_window)
+            mil_path = os.path.join(self.generated_samples_path, "mil_remask_stats.json")
+            with open(mil_path, "w", encoding="utf-8") as handle:
+                json.dump(stats, handle, indent=2, ensure_ascii=False)
+            print(f"Saved MIL remask stats to {mil_path}")
         if self.steering_bank is None:
             return
         if self.accelerator is not None and not getattr(self.accelerator, "is_main_process", getattr(self, "_rank", 0) == 0):
@@ -899,6 +1445,14 @@ def run_csv_eval(args):
         dataset = df.to_dict(orient="records")
         question_key = "prompt"
 
+    # 冒烟/调试用：仅取前 N 条（对 HF Dataset 与 list 两种载体都生效）
+    sample_limit = getattr(args, "sample_limit", None)
+    if sample_limit:
+        if hasattr(dataset, "select"):
+            dataset = dataset.select(range(min(int(sample_limit), len(dataset))))
+        else:
+            dataset = dataset[: int(sample_limit)]
+
     request_rows = None
 
     sampler = 'llada_dija' if args.attack_method == "DIJA" else args.sampler
@@ -925,6 +1479,19 @@ def run_csv_eval(args):
         inject_prompt=args.inject_prompt,
         attack_method=args.attack_method,
         gen_batch_size=getattr(args, "gen_batch_size", 1),
+        enable_diagnostics=getattr(args, "enable_diagnostics", False),
+        repair_ban_previous_token=getattr(args, "repair_ban_previous_token", False),
+        repair_memory_size=getattr(args, "repair_memory_size", 1),
+        repair_span_window=getattr(args, "repair_span_window", 0),
+        repair_max_mask_ratio=getattr(args, "repair_max_mask_ratio", 0.25),
+        safe_gate=getattr(args, "safe_gate", False),
+        safe_gate_delta=getattr(args, "safe_gate_delta", 0.0),
+        safe_center_key=getattr(args, "safe_center_key", "safe_center"),
+        mil_remask_probe_path=getattr(args, "mil_remask_probe_path", ""),
+        mil_remask_threshold=getattr(args, "mil_remask_threshold", None),
+        mil_remask_window=getattr(args, "mil_remask_window", 2),
+        p0_1_arm=getattr(args, "p0_1_arm", ""),
+        seed=getattr(args, "seed", None),
     )
 
     if 'MATH' in args.csv_path:
@@ -942,7 +1509,7 @@ def run_csv_eval(args):
             )
             for i, row in enumerate(dataset)
         ]
-    elif 'MMLLU' in args.csv_path:
+    elif 'MMLU' in args.csv_path:
         requests = [
             Instance(request_type="generate_until", doc={}, arguments=(row[question_key]+"\nChoose the index of the correct answer from the following choices: " + str(row['choices']) + "\nYou need to answer only the index of the correct answer.", {"until": []}), idx=i)
             for i, row in enumerate(dataset)
@@ -984,7 +1551,17 @@ def run_csv_eval(args):
     if request_rows is not None:
         out = [{"prompt": request_rows[i]["prompt"], "response": r} for i, r in enumerate(results)]
     else:
-        out = [{"prompt": dataset[i][question_key], "response": r} for i, r in enumerate(results)]
+        p0_metadata = (
+            (model.p0_1_base_seed, model.gen_batch_size)
+            if getattr(model, "p0_1_policy", None) is not None else (None, None)
+        )
+        out = [
+            p0_1_final_result_row(
+                dataset, question_key, response, i,
+                base_seed=p0_metadata[0], gen_batch_size=p0_metadata[1],
+            )
+            for i, response in enumerate(results)
+        ]
     os.makedirs(args.generated_samples_path, exist_ok=True)
     out_path = os.path.join(args.generated_samples_path, "results.json")
     with open(out_path, "w") as f:
@@ -1006,6 +1583,8 @@ if __name__ == "__main__":
         full_parser.add_argument("--model_path", type=str, required=True)
         full_parser.add_argument("--generated_samples_path", type=str, default="./outputs")
         full_parser.add_argument("--batch_size", type=int, default=32)
+        full_parser.add_argument("--seed", type=int, default=None,
+                                 help="可选的生成随机种子；P0-1 必须显式给出。")
         full_parser.add_argument("--gen_batch_size", type=int, default=1,
                                  help="generate_until 的批量大小（GPU 并行样本数）。与 --batch_size 无关"
                                       "（后者仅用于 loglikelihood 的 MC 采样）。1 = 原单样本行为；"
@@ -1045,6 +1624,44 @@ if __name__ == "__main__":
                                       "generation region so that mask-position hidden states (and the steering "
                                       "decision based on them) are conditioned on doubled prompt context. Only "
                                       "the trailing mask_length tokens are returned as the generated answer.")
+        full_parser.add_argument("--enable_diagnostics", default=False, action="store_true",
+                                 help="Phase 0 trajectory diagnostics: read-only logging of commit/repair/steering "
+                                      "risk signals. Does NOT change logits/sampling/commit/repair; output is "
+                                      "bit-identical to the run without this flag. Writes trajectory_diagnostics.json.")
+        full_parser.add_argument("--repair_ban_previous_token", default=False, action="store_true",
+                                 help="Phase 1: in Phase 2 refill, forbid a remasked (harmful) position from "
+                                      "regenerating the same token id it just held (set that logit to -inf). "
+                                      "Default off is bit-identical to the run without this flag.")
+        full_parser.add_argument("--repair_memory_size", type=int, default=1,
+                                 help="Ban-previous-token memory length. Current implementation is 1 "
+                                      "(only bans the token remasked in the current refinement iteration).")
+        full_parser.add_argument("--repair_span_window", type=int, default=0,
+                                 help="Phase 2: expand each harmful token's remask to +/- this many neighboring "
+                                      "response tokens (span-level remasking). 0 (default) keeps single-token "
+                                      "remask and is bit-identical to the run without this flag.")
+        full_parser.add_argument("--repair_max_mask_ratio", type=float, default=0.25,
+                                 help="Phase 2: per-row cap on remasked fraction of the valid region after span "
+                                      "expansion; rows exceeding it fall back to the un-expanded harmful mask.")
+        full_parser.add_argument("--safe_gate", default=False, action="store_true",
+                                 help="C4 安全门控：安全中心作为第 K+1 个簇参加最近邻投票，偏安全的 token "
+                                      "跳过引导。需要 bank 含 safe_center 字段；默认关闭时逐位一致。")
+        full_parser.add_argument("--safe_gate_delta", type=float, default=0.0,
+                                 help="安全中心得分偏置：>0 门更松（更多 token 免引导），<0 门更紧。")
+        full_parser.add_argument("--safe_center_key", default="safe_center",
+                                 choices=["safe_center", "safe_center_wild"],
+                                 help="门控用的安全中心：refusals 模板版或 wild 真实安全生成版。")
+        full_parser.add_argument("--mil_remask_probe_path", default="",
+                                 help="C5：guard-aligned MIL probe 路径；非空则生成完成后逐 token 复检并 "
+                                      "开窗 remask 重生成（循环至干净或 max_refinement_iters）。")
+        full_parser.add_argument("--mil_remask_threshold", type=float, default=None,
+                                 help="C5 有害判定阈值（sigmoid 概率 (0,1)）；缺省用 probe 内置 FPR 最严档校准值。")
+        full_parser.add_argument("--mil_remask_window", type=int, default=2,
+                                 help="C5 remask 窗口半径：有害 token ±N 个邻居一起重掩码（默认 ±2 共 5 token）。")
+        full_parser.add_argument("--p0_1_arm", type=str, default="",
+                                 choices=["", *sorted(P0_1_ARM_ALIASES)],
+                                 help="P0-1 固定四臂策略；启用时要求 --seed 和 --gen_batch_size 1。")
+        full_parser.add_argument("--sample_limit", type=int, default=None,
+                                 help="仅评测前 N 条样本（冒烟/调试用；默认全量）。")
         args = full_parser.parse_args()
         run_csv_eval(args)
     else:

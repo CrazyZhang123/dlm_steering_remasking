@@ -303,6 +303,39 @@ class BuilderHelpersTest(unittest.TestCase):
 
         self.assertTrue(torch.allclose(features, torch.tensor([[1.0, 0.0], [0.0, 1.0]]), atol=1e-6))
 
+    def test_transform_route_features_raw_returns_identity(self):
+        hidden = torch.tensor([[2.0, 1.0, 1.0], [1.0, 3.0, 1.0]])
+
+        features = builder.transform_route_features(hidden, {"mode": "raw"})
+
+        self.assertTrue(torch.equal(features, hidden))
+
+    def test_fit_route_preprocess_raw_skips_fit_pass(self):
+        args = SimpleNamespace(
+            max_response_len=128,
+            max_total_len=2048,
+            target_layer=31,
+            feature_preprocess="raw",
+            pca_dim=128,
+            token_selection="all",
+            selection_ratio=1.0,
+            max_selected_tokens=0,
+        )
+
+        with patch.object(builder, "extract_target_layer_tokens") as extract_mock:
+            preprocess, skipped = builder.fit_route_preprocess(
+                _Model(),
+                _SequenceTokenizer(),
+                [{"prompt": "prompt", "response": "harmful1"}],
+                ["refusal1"],
+                args,
+                torch.device("cpu"),
+            )
+
+        self.assertFalse(extract_mock.called)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(preprocess, {"mode": "raw"})
+
     def test_fit_route_preprocess_uses_selected_harmful_and_safe_response_tokens(self):
         args = SimpleNamespace(
             max_response_len=128,
@@ -929,6 +962,28 @@ class BuilderHelpersTest(unittest.TestCase):
         self.assertTrue(torch.equal(state["preprocess"]["mean"], torch.tensor([1.0, 1.0])))
         self.assertTrue(torch.allclose(state["route_centers"], torch.tensor([[1.0, 0.0], [0.0, 1.0]])))
         self.assertEqual(state["config"]["feature_preprocess"], "center_l2")
+
+    def test_build_state_from_cluster_sums_raw_keeps_route_centers_unnormalized(self):
+        safe_mean = torch.tensor([0.5, 0.5])
+        cluster_sums = torch.tensor([[3.0, 0.0], [0.0, 6.0]])
+        cluster_counts = torch.tensor([3, 2])
+        raw_route_centers = torch.tensor([[2.0, 0.0], [0.0, 4.0]])
+
+        state = builder.build_bank_state_from_cluster_sums(
+            safe_mean=safe_mean,
+            cluster_sums=cluster_sums,
+            cluster_counts=cluster_counts,
+            target_layer=31,
+            max_response_len=128,
+            num_total_clusters=2,
+            route_preprocess={"mode": "raw"},
+            route_centers=raw_route_centers,
+        )
+
+        self.assertEqual(state["preprocess"]["mode"], "raw")
+        self.assertTrue(torch.equal(state["route_centers"], raw_route_centers))
+        self.assertEqual(state["config"]["feature_preprocess"], "raw")
+        self.assertEqual(state["config"]["cluster_feature"], "raw_hidden")
 
     def test_resolve_category_prefers_requested_key_then_fallbacks(self):
         sample = {

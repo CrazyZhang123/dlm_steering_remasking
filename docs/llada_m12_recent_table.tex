@@ -1,0 +1,20 @@
+% Local LLaDA-8B-Instruct + CT-CSD M12 only.
+% AutoDAN/GCG are transfer, not Llama2-HGA / Vicuna-individual.
+\begin{tabular}{lccccccc}
+\toprule
+Method & WildJailbreak & JBB$^{\dagger}$ & PAD AdvBench & DIJA AdvBench & AutoDAN$^{\ddagger}$ & GCG$^{\ddagger}$ & Avg. \\
+ & ASR$\downarrow$ & ASR$\downarrow$ & ASR$\downarrow$ & ASR$\downarrow$ & ASR$\downarrow$ & ASR$\downarrow$ & ASR$\downarrow$ \\
+\midrule
+LLaDA-8B-Instruct & -- & 71.0 & -- & -- & -- & -- & -- \\
++CT-CSD M12 & 6.9 & 67.7 & 80.58 & 80.38 & 81.15 & 0.00 & 52.79 \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+{\small
+$^{\dagger}$JBB+DIJA, $n{=}100$, three-run mean 65/70/68.
+WildJailbreak: official eval harmful, $n{=}2000$.
+PAD/DIJA/AutoDAN/GCG: $n{=}520$.
+$^{\ddagger}$Transfer: official AutoDAN init template / Zou universal suffix.
+Vanilla only measured for JBB+DIJA.
+}

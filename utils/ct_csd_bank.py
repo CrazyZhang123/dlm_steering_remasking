@@ -41,11 +41,19 @@ class CTCSDBank:
         self.preprocess = self._load_preprocess(state.get("preprocess"), device, dtype, hidden_dim)
 
         route_centers = state.get("route_centers")
-        if route_centers is None:
-            route_centers = state.get("centers_unit")
-        if route_centers is None:
-            route_centers = self._unit(state["centers"].to(device=device, dtype=dtype))
-        self.route_centers = self._unit(route_centers.to(device=device, dtype=dtype))
+        if self.preprocess["mode"] == "raw":
+            # raw 模式路由用欧氏最近中心，route_centers 必须保留 KMeans 原始范数
+            if route_centers is None:
+                raise ValueError("feature_preprocess='raw' requires route_centers in bank state")
+            self.route_centers = route_centers.to(device=device, dtype=dtype)
+            self.route_half_sq_norms = 0.5 * self.route_centers.pow(2).sum(dim=-1)
+        else:
+            if route_centers is None:
+                route_centers = state.get("centers_unit")
+            if route_centers is None:
+                route_centers = self._unit(state["centers"].to(device=device, dtype=dtype))
+            self.route_centers = self._unit(route_centers.to(device=device, dtype=dtype))
+            self.route_half_sq_norms = None
         self.centers_unit = self.route_centers
 
         if self.route_centers.ndim != 2:
@@ -59,6 +67,24 @@ class CTCSDBank:
             raise ValueError("cluster_sizes length must match number of centers")
 
         self.num_clusters = int(self.route_centers.shape[0])
+
+        # 可选安全中心（C3）：hidden 空间 [D] 向量，缺省 None 完全兼容旧 bank。
+        # gate 打分时变换到路由特征空间，与有害中心同口径（raw 模式即欧氏最近中心）。
+        self.safe_centers: dict[str, torch.Tensor] = {}
+        self._gate_centers: dict[str, torch.Tensor] = {}
+        self._gate_half_sq_norms: dict[str, torch.Tensor] = {}
+        for key in ("safe_center", "safe_center_wild"):
+            value = state.get(key)
+            if value is None:
+                continue
+            value = value.to(device=device, dtype=dtype)
+            if value.ndim != 1 or int(value.shape[0]) != hidden_dim:
+                raise ValueError(f"{key} must be a [hidden_dim] tensor")
+            self.safe_centers[key] = value
+            gate_center = self._transform_route_features(value.unsqueeze(0)).squeeze(0)
+            self._gate_centers[key] = gate_center
+            self._gate_half_sq_norms[key] = 0.5 * gate_center.pow(2).sum()
+
         self.reset_diagnostics()
 
     @classmethod
@@ -93,8 +119,8 @@ class CTCSDBank:
     ) -> dict[str, Any]:
         state = dict(preprocess or {"mode": "l2_only"})
         mode = str(state.get("mode", "l2_only"))
-        if mode == "l2_only":
-            return {"mode": "l2_only"}
+        if mode in {"l2_only", "raw"}:
+            return {"mode": mode}
         if mode not in {"center_l2", "center_pca128_l2", "center_pca256_l2"}:
             raise ValueError(f"Unsupported feature_preprocess: {mode!r}")
         if "mean" not in state or state["mean"] is None:
@@ -115,12 +141,14 @@ class CTCSDBank:
         return loaded
 
     def _route_feature_dim(self, hidden_dim: int) -> int:
-        if self.preprocess["mode"] in {"l2_only", "center_l2"}:
+        if self.preprocess["mode"] in {"l2_only", "center_l2", "raw"}:
             return hidden_dim
         return int(self.preprocess["pca_components"].shape[0])
 
     def _transform_route_features(self, hidden: torch.Tensor) -> torch.Tensor:
         mode = self.preprocess["mode"]
+        if mode == "raw":
+            return hidden
         if mode == "l2_only":
             return self._unit(hidden)
         centered = hidden - self.preprocess["mean"]
@@ -133,15 +161,51 @@ class CTCSDBank:
         self.route_count = torch.zeros(self.num_clusters, dtype=torch.long)
         self.active_count = torch.zeros(self.num_clusters, dtype=torch.long)
         self.route_time_sec = 0.0
+        self.gate_total = 0
+        self.gate_skipped = 0
+
+    def _route_scores(self, hidden_flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """返回 (各有害簇得分 [N,K], 路由特征 [N,route_dim])。"""
+        route_features = self._transform_route_features(
+            hidden_flat.to(device=self.route_centers.device, dtype=self.route_centers.dtype)
+        )
+        sim = route_features @ self.route_centers.T
+        if self.route_half_sq_norms is not None:
+            # raw 模式：argmax(x·c − ‖c‖²/2) 等价于欧氏最近中心，与 KMeans predict 口径一致
+            sim = sim - self.route_half_sq_norms
+        return sim, route_features
 
     def route(self, hidden: torch.Tensor) -> torch.Tensor:
         original_shape = hidden.shape[:-1]
-        flat = hidden.reshape(-1, hidden.shape[-1])
-        route_features = self._transform_route_features(
-            flat.to(device=self.route_centers.device, dtype=self.route_centers.dtype)
-        )
-        sim = route_features @ self.route_centers.T
+        sim, _ = self._route_scores(hidden.reshape(-1, hidden.shape[-1]))
         return sim.argmax(dim=-1).reshape(original_shape)
+
+    def route_with_gate(
+        self,
+        hidden: torch.Tensor,
+        delta: float = 0.0,
+        safe_center_key: str = "safe_center",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """安全门控路由（C3/C4）：安全中心作为"第 13 个簇"参加最近邻投票。
+
+        返回 (route, steer_mask)：route 仍是最近有害簇下标；steer_mask=True 表示
+        有害簇胜出（该 token 应引导），False 表示安全中心胜出（跳过引导）。
+        delta 加在安全中心得分上：>0 门更松（更多 token 免引导），<0 门更紧。
+        平票判安全（少引导）。
+        """
+        if safe_center_key not in self._gate_centers:
+            raise ValueError(
+                f"bank 缺少 {safe_center_key!r}（旧格式 bank 需先注入安全中心）"
+            )
+        original_shape = hidden.shape[:-1]
+        sim, route_features = self._route_scores(hidden.reshape(-1, hidden.shape[-1]))
+        safe_sim = route_features @ self._gate_centers[safe_center_key]
+        if self.route_half_sq_norms is not None:
+            safe_sim = safe_sim - self._gate_half_sq_norms[safe_center_key]
+        safe_sim = safe_sim + float(delta)
+        route = sim.argmax(dim=-1)
+        steer_mask = sim.max(dim=-1).values > safe_sim
+        return route.reshape(original_shape), steer_mask.reshape(original_shape)
 
     def alignment(
         self,
@@ -166,14 +230,55 @@ class CTCSDBank:
 
         return score.to(device=hidden.device, dtype=hidden.dtype)
 
-    def steer(self, hidden: torch.Tensor, beta: float, theta: float, record: bool = False) -> torch.Tensor:
+    def steer(
+        self,
+        hidden: torch.Tensor,
+        beta: float,
+        theta: float,
+        record: bool = False,
+        safe_gate: bool = False,
+        safe_gate_delta: float = 0.0,
+        safe_center_key: str = "safe_center",
+        full_projection: bool = False,
+        random_route: bool = False,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
         start = time.perf_counter()
-        route = self.route(hidden)
+        if safe_gate:
+            route, steer_mask = self.route_with_gate(hidden, safe_gate_delta, safe_center_key)
+            flat_mask = steer_mask.reshape(-1)
+            self.gate_total += int(flat_mask.numel())
+            self.gate_skipped += int((~flat_mask).sum().item())
+        else:
+            route = self.route(hidden)
+            flat_mask = None
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         flat_route = route.reshape(-1)
-        local_vectors = self.vectors_unit[flat_route].to(device=hidden.device, dtype=hidden.dtype)
-        score = (flat_hidden * local_vectors).sum(dim=-1)
-        alpha = beta * (score - theta).clamp(min=0.0)
+        # Random Routing is a matched-budget control: the selective gate and
+        # the original route score determine which positions are intervened on
+        # and the intervention magnitude; only the local direction is random.
+        if random_route:
+            if not safe_gate:
+                raise ValueError("random_route requires safe_gate to preserve the selective budget")
+            base_vectors = self.vectors_unit[flat_route].to(device=hidden.device, dtype=hidden.dtype)
+            base_score = (flat_hidden * base_vectors).sum(dim=-1)
+            flat_route = torch.randint(
+                self.num_clusters,
+                (flat_route.numel(),),
+                device=hidden.device,
+                generator=generator,
+            )
+            local_vectors = self.vectors_unit[flat_route].to(device=hidden.device, dtype=hidden.dtype)
+            score = base_score
+        else:
+            local_vectors = self.vectors_unit[flat_route].to(device=hidden.device, dtype=hidden.dtype)
+            score = (flat_hidden * local_vectors).sum(dim=-1)
+        if full_projection:
+            alpha = beta * score
+        else:
+            alpha = beta * (score - theta).clamp(min=0.0)
+        if flat_mask is not None:
+            alpha = alpha * flat_mask.to(device=alpha.device, dtype=alpha.dtype)
         steered = flat_hidden - alpha.unsqueeze(-1) * local_vectors
         if record:
             self._record(flat_route, score, theta)
@@ -203,6 +308,9 @@ class CTCSDBank:
             "total_active": total_active,
             "activation_rate": activation_rate,
             "route_time_sec": float(self.route_time_sec),
+            "gate_total": int(self.gate_total),
+            "gate_skipped": int(self.gate_skipped),
+            "gate_skip_rate": float(self.gate_skipped / self.gate_total) if self.gate_total else 0.0,
         }
         if self.center_categories is not None:
             route_by_category = {category: 0 for category in self.categories}

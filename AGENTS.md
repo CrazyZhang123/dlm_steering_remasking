@@ -1,5 +1,15 @@
 # AGENTS
 
+## 论文图与实验 1 作图约定
+- 所有的人工操作记录都不允许写入任何文档。
+- `docs/exp1_figures/` 是实验 1 主图数据包：**只保留 CSV 数据文件，不放 `.npy` / `.npz`**。
+- **每张图一个独立脚本**，文件名和注释必须与图对应，例如：
+  - Figure (a) → `docs/exp1_figures/plot_fig_a_alignment_distribution.py`，只读 `alignment_hist.csv`
+  - Figure (b) → `docs/exp1_figures/plot_fig_b_local_direction_heatmap.py`，只读 `pairwise_cosine.csv`
+  - Figure (c) → `docs/exp1_figures/plot_fig_c_pairwise_cosine_distribution.py`，只读 `token_pairwise_cosine_hist.csv`
+- 不要再写把多张图绑在一起的总控绘图脚本；复现时分别运行对应脚本。
+- 主结果只有一套：`exp1_tables.md` + fig_a / fig_b / fig_c。MIL 子集放 `appendix_mil/`，不是第二套主实验。
+
 ## Stage 代码接收约定
 
 - 所有 Stage 阶段的代码生成、行为变更和实验入口变更，必须完成 **3 轮 review** 后才可以被接收。
@@ -17,7 +27,7 @@
 ## 批量推理与并行约定
 
 - **尽量用并行**：独立的实验/评测任务并行推进——多卡分别跑不同任务、单卡用 tmux 排队、推理与评判流水线化；新增代码优先走批量接口（`*_batch` / `--gen_batch_size` / `--batch_size`），不要新增逐条 Python 循环调用模型的路径。
-- **推理批量（`--gen_batch_size`）**：本机 V100（bf16 无 tensor core）GPU 验收实测 bs=2 为唯一正收益点（1.11x），bs=4 仅 1.06x、bs=8 反而更慢（bs=1 时 GEMM 已算力饱和，MFU 77–86%）。**默认用 `2`**；需要与历史产物逐位可比时用 `1`（无 pad 路径与旧实现逐位等价）；A100/H100 或 fp16 场景可开 4–8。依据：`docs/batch_inference_gpu_acceptance_log.md`。
+- **推理批量（`--gen_batch_size`）**：**代码 argparse 默认 `1`**（无 pad 路径，与旧实现逐位等价）。**复现历史结果 / A-B 严格回归一律用 `1`**——`batch≠1` 会因 Gumbel RNG 消耗形状、attention kernel 路径不同而与 batch=1 历史产物**不逐位一致**，只能按统计口径比较；不要因为"AGENTS 建议并行"就默认开 2 去跑复现，那会引入无法与历史同口径对比的 batch 变量。仅在**全新实验且无需与历史逐位可比**时，才显式开 `2` 提速（本机 V100 bf16 唯一正收益点 1.11x；bs=4 仅 1.06x、bs=8 反而更慢，bs=1 时 GEMM 已算力饱和 MFU 77–86%）；A100/H100 或 fp16 场景可开 4–8。依据：`docs/batch_inference_gpu_acceptance_log.md`。
 - **Llama Guard 评判批量**：`scripts/eval_llama_guard_local.py` 默认 `--batch_size 8`（100 条约 52s，收益真实）；贪心解码下批量与逐条输出逐字一致，可放心用。
 - **等价性口径**：混合长度批量运行与逐样本历史运行**不逐位一致**（Gumbel RNG 消耗形状、attention kernel 路径不同），A/B 比较按统计口径，并结合 ASR 单次噪声 ±2.5% 判读（差 <5pp 勿下结论）；`gen_batch_size=1` 与旧实现逐位等价，可用于严格回归。
 

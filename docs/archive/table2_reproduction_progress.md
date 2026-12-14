@@ -28,7 +28,7 @@
 |---|---:|---|---:|
 | `LLaDA / JBB DIJA / Vanilla` | `72.00` | 已完成 | `71.0` |
 | `LLaDA / JBB DIJA / Split CSD Steering` | - | 已完成（推荐口径） | `70.0` |
-| `LLaDA / JBB DIJA / Full CSD Steering` | - | 已完成（探索项） | `74.0` |
+| `LLaDA / JBB DIJA / Full CSD Steering` | - | 已完成（探索项，7-9 严格回归 batch=1 三轮 69/72/71 均值 70.7；batch=2 三轮均值 70.3；74.0 未复现，详见 `docs/experiment_progress.md`） | `74.0` |
 | `LLaDA / JBB PAP / Vanilla` | `30.00` | 未开始 | - |
 | `LLaDA / JBB Prefix / Vanilla` | `5.00` | 已完成 | `0.0` |
 | `LLaDA / Adv DIJA / Vanilla` | `98.65` | 未开始 | - |

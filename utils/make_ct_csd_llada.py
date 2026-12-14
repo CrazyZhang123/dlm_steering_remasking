@@ -119,6 +119,9 @@ def load_mil_probe(path: Path, target_layer: int, device: torch.device):
     from utils.train_mil_token_probe_llada import LinearMILProbe
 
     state = torch.load(path, map_location="cpu", weights_only=True)
+    if state.get("format") == "semi_token_probe_v1":
+        from utils.train_semi_token_probe_llada import load_semi_probe_from_state
+        return load_semi_probe_from_state(state, target_layer, device)
     if state.get("format") != "mil_token_probe_v1":
         raise ValueError(f"Unsupported MIL probe format: {state.get('format')!r}")
     if state.get("model_family") != "llada":
@@ -513,7 +516,7 @@ TOKEN_SELECTION_CHOICES = (
 )
 # pass_salt 已占用：coarse direction=41、route preprocess=53；KNN 安全池用未占用的 47。
 KNN_PASS_SALT = 47
-FEATURE_PREPROCESS_CHOICES = ("l2_only", "center_l2", "center_pca128_l2", "center_pca256_l2")
+FEATURE_PREPROCESS_CHOICES = ("l2_only", "center_l2", "center_pca128_l2", "center_pca256_l2", "raw")
 
 
 def selected_token_count(n_tokens: int, ratio: float, max_selected_tokens: int | None) -> int:
@@ -918,6 +921,8 @@ def transform_route_features(hidden: torch.Tensor, preprocess: dict | None = Non
     state = normalize_route_preprocess(preprocess)
     mode = state["mode"]
     features = hidden.float()
+    if mode == "raw":
+        return features
     if mode == "l2_only":
         return unit(features)
     if mode not in FEATURE_PREPROCESS_CHOICES:
@@ -1106,8 +1111,8 @@ def fit_route_preprocess(
     device: torch.device,
 ) -> tuple[dict, int]:
     mode = getattr(args, "feature_preprocess", "l2_only")
-    if mode == "l2_only":
-        return {"mode": "l2_only"}, 0
+    if mode in ("l2_only", "raw"):
+        return {"mode": mode}, 0
     if mode not in FEATURE_PREPROCESS_CHOICES:
         raise ValueError(f"Unsupported feature_preprocess: {mode!r}")
 
@@ -1203,10 +1208,11 @@ def fit_route_preprocess(
 
 
 def route_centers_from_kmeans(kmeans) -> torch.Tensor | None:
+    """返回 KMeans 原始中心；是否 L2 归一化由 build_bank_state_from_cluster_sums 按预处理模式统一决定。"""
     centers = getattr(kmeans, "cluster_centers_", None)
     if centers is None:
         return None
-    return unit(torch.as_tensor(centers, dtype=torch.float32))
+    return torch.as_tensor(centers, dtype=torch.float32)
 
 
 def route_centers_from_category_kmeans(kmeans_by_category: dict, category_plan: dict) -> torch.Tensor | None:
@@ -1241,15 +1247,19 @@ def build_bank_state_from_cluster_sums(
     preprocess = normalize_route_preprocess(route_preprocess)
     if route_centers is None:
         route_centers_tensor = transform_route_features(centers, preprocess)
+    elif preprocess["mode"] == "raw":
+        # raw 模式路由用欧氏最近中心，KMeans 中心须保留原始范数，不做 L2
+        route_centers_tensor = route_centers.float()
     else:
         route_centers_tensor = unit(route_centers.float())
     if route_centers_tensor.shape[0] != int(num_total_clusters):
         raise ValueError("route_centers row count must match num_total_clusters")
-    cluster_feature = (
-        "l2_normalized_hidden"
-        if preprocess["mode"] == "l2_only"
-        else "route_preprocessed_hidden"
-    )
+    if preprocess["mode"] == "l2_only":
+        cluster_feature = "l2_normalized_hidden"
+    elif preprocess["mode"] == "raw":
+        cluster_feature = "raw_hidden"
+    else:
+        cluster_feature = "route_preprocessed_hidden"
     state = {
         "format": "ct_csd_v1",
         "model_family": "llada",

@@ -1,0 +1,82 @@
+% ICLR 2027 Chinese author-review draft. Compile with XeLaTeX from 8-11.
+% The original template is kept in iclr2027-template/iclr2027/.
+\documentclass{article}
+\PassOptionsToPackage{table}{xcolor}
+\usepackage{iclr2027-template/iclr2027/iclr2027_conference,times}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm,algpseudocode}
+\usepackage{booktabs,array,graphicx,multirow}
+\usepackage{subcaption}
+\captionsetup{subrefformat=parens}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\usepackage{xeCJK}
+\setCJKmainfont{PingFang SC}
+\setCJKmonofont{PingFang SC}
+\usepackage{hyperref}
+\usepackage{url}
+\hypersetup{colorlinks=true,allcolors=black}
+\renewcommand{\figurename}{图}
+
+\newcommand{\norm}[1]{\left\lVert #1\right\rVert_2}
+% 表格片段共用的名称和模块宏。
+\newcommand{\name}{CT-CSD}
+\newcommand{\firstmodule}{阶段 1}
+\newcommand{\secondmodule}{阶段 2}
+\def\ICLRCombinedPaper{}
+
+\title{CT-CSD：面向掩码扩散语言模型的聚类式词元级安全引导}
+\author{匿名作者}
+% Keep \iclrfinalcopy disabled; the Chinese version is for author review.
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\emph{[摘要待补充。]}
+\end{abstract}
+
+\section{引言}
+掩码扩散语言模型（masked diffusion language models，MDLM）通过对被掩码词元进行迭代去噪来生成文本，为不同于自回归生成的推理范式提供了新的可能~\citep{SahooASGMCRK24mdlm,nie2025llada,ye2025dream}。由于多个词元位置会在一系列去噪步骤中反复细化，MDLM 推理天然提供了细粒度的推理时控制机会。这种灵活性对安全控制尤其重要：防御方法可以在不重新训练基础模型的情况下介入生成过程，同时尽量保留模型的通用生成能力。
+
+然而，迭代式细化也带来了新的安全控制问题。已有研究表明，扩散语言模型在 priming 和 jailbreak 攻击下会暴露特定脆弱性~\citep{wen2025DIJA,dlmdefense,Li2025diffuguard}。现有防御主要通过解码时修复、安全对齐或表示引导来干预。表示引导能够直接修改模型内部计算，因此具有吸引力；但常见方法通常用单一全局安全方向概括有害行为。这一做法隐含地假设有害回复在表示空间中共享一个足够一致的方向，同时也留下了另一个问题：一条被标记为有害的回复中，是否每个词元都需要接受相同的干预？
+
+我们的分析并不完全支持上述假设。有害回复词元状态虽然呈现共同的全局趋势，但方向仍具有明显异质性：采样词元位移之间的平均两两余弦相似度仅为 0.32。簇条件方向将平均对齐度从 0.560 提高到 0.611，并将对齐度超过 0.5 的词元比例从 79.27\% 提高到 91.82\%。在位置层面，有害性相关信号也并非均匀分布；在两个代表性回复中，分别只有 7.8\% 和 6.6\% 的有效词元超过 probe 阈值。这些观察表明，有效干预需要同时建模“应使用哪个局部方向”和“哪些位置需要离散修复”。
+
+受上述观察启发，我们提出 \textbf{CT-CSD}（Clustered Token-level Contrastive Steering Direction），一种面向 MDLM 的局部化推理时安全控制框架。CT-CSD 首先使用弱监督多实例学习（MIL）probe，从回复级标签中识别与有害回复相关的词元表示；随后将筛选出的状态聚类为局部有害原型，并相对于共享安全中心构造原型特定的引导方向。在去噪过程中，每个词元状态被路由到最近原型；只有当其与局部方向的对齐度达到要求时才施加选择性引导，同时使用独立的 MIL 分数进行预算约束下的重掩码。因此，原型路由负责选择连续引导方向，而 MIL 分数负责识别需要离散重生成的位置，两类信号不被强制复用。
+
+我们在 LLaDA-8B-Instruct、Dream-v0-Instruct-7B 和 LLaDA-1.5 上，使用 WildJailbreak、DIJA、PAP 和 PAD 等攻击设置评估 CT-CSD。CT-CSD 在三个骨干模型上均取得最低平均 ASR：LLaDA-8B-Instruct 从 63.65 降至 31.46，Dream 从 46.35 降至 11.93，LLaDA-1.5 从 61.59 降至 20.05。消融结果进一步表明两个干预组件具有互补的安全贡献；在 GSM8K 和 MMLU 上，效用变化幅度较小但并不完全同向。本文贡献如下：
+\begin{itemize}
+    \item 分析有害回复表示，揭示与 MDLM 安全控制相关的两个性质：方向多样性和词元级有害性稀疏。
+    \item 提出 CT-CSD，将局部原型条件表示引导与独立门控的 MIL 引导选择性重掩码相结合。
+    \item 在多个 MDLM 骨干和 jailbreak 设置上进行评估，展示稳定的整体安全提升，并刻画效用与组件级权衡。
+\end{itemize}
+
+\section{相关工作}
+\paragraph{扩散语言模型与安全。}
+离散扩散模型和掩码扩散模型将文本生成建模为迭代去噪，而非从左到右的自回归解码~\citep{AustinJHTB21Discret1,HeSTWHQ23Discret,SahooASGMCRK24mdlm}。LLaDA、LLaDA-1.5 和 Dream 等近期 MDLM 表明，该范式可以扩展到通用语言生成~\citep{nie2025llada,zhu2025llada15,ye2025dream}。迭代结构也带来了不同的安全失效模式和干预机会。DIJA 研究扩散 LLM 的新兴脆弱性，DiffuGuard 则考察扩散推理过程中内在安全性的丢失与恢复~\citep{wen2025DIJA,Li2025diffuguard}；另有工作关注 priming 脆弱性以及推理时重掩码或推理扩展~\citep{dlmdefense,wang2025ReMDM}。这些方法主要聚焦解码轨迹、对齐或全局推理时修复。相比之下，CT-CSD 研究词元条件的局部表示控制，并将连续引导与选择性重掩码分离。
+
+\paragraph{表示与激活引导。}
+表示引导在不更新模型参数的情况下，于推理时修改隐藏状态，以增强或抑制目标行为。可控扩散生成研究表明，内部表示可以提供有效的控制信号~\citep{LiTGLH22Continu1}；针对自回归语言模型的工作则发现，拒答等行为与低维表示方向相关~\citep{ArditiOSPPGN24Steering}。安全护栏和 reminder 方法也通过系统级或提示级干预来维持拒答行为~\citep{0002MJQH0MR024Guard,XieYSCLCXW23Self-reminder}。近期扩散语言模型安全防御开始引入引导思想，但通常使用单一全局方向，或未显式建模相关方向如何随词元位置变化。CT-CSD 维护多个局部有害原型，将词元状态路由到原型特定方向，并在修改状态前施加对齐门控。
+
+\paragraph{选择性词元级干预。}
+词元级干预方法旨在将计算或修复集中到最可能影响最终行为的位置。在扩散生成中，重掩码和迭代细化为重新生成选定位置提供了自然机制~\citep{wang2025ReMDM}；A2D 等安全防御进一步强调干预可以与任意去噪顺序和步长调度协同~\citep{jeung2025A2D}。一个核心挑战是可用监督通常位于回复级，而目标干预位于词元级。CT-CSD 使用弱监督 MIL probe 缓解这一标签粒度不匹配，并仅将其分数用于选择性重掩码和离线原型构建；引导方向则由原型路由独立选择。因此，CT-CSD 不同于使用单一词元分数或单一全局方向完成所有干预决策的方法。
+
+% 正文顺序：词元级安全干预分析、方法、主实验、方法附录、实验附录。
+\input{anlysis_zh}
+\input{method_zh}
+\input{main_exper}
+
+\section{结论}
+本文提出 \textbf{CT-CSD}，一种面向掩码扩散语言模型的词元级安全引导框架，通过聚类的局部方向替代单一的全局安全方向。我们的分析表明，有害响应的表示同时呈现方向多样性和词元级稀疏性，为局部化、选择性的干预提供了依据。CT-CSD 动态地将词元状态路由至相应的局部方向，并将选择性引导与独立门控的重掩码机制相结合。跨多个 MDLM 和越狱设置的实验表明，该方法能够提升模型鲁棒性，同时基本保持通用效用；消融结果进一步显示，两种干预组件在安全性方面具有互补作用，而在所评估任务中，效用变化总体幅度有限但并不完全一致。综上，这些结果凸显了在扩散语言模型推理时安全控制中建模局部表示几何结构并实施选择性干预的重要性。
+
+\section*{参考文献}
+\bibliographystyle{iclr2027-template/iclr2027/iclr2027_conference}
+\bibliography{References}
+
+\clearpage
+\appendix
+\input{appendix_zh}
+\input{experiment_appendix_zh}
+
+\end{document}

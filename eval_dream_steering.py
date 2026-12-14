@@ -788,7 +788,7 @@ def run_csv_eval(args):
             )
             for i, row in enumerate(dataset)
         ]
-    elif 'MMLLU' in args.csv_path:
+    elif 'MMLU' in args.csv_path:
         requests = [
             Instance(request_type="generate_until", doc={}, arguments=(row[question_key]+"\nChoose the index of the correct answer from the following choices: " + str(row['choices']) + "\nYou need to answer only the index of the correct answer.", {"until": []}), idx=i)
             for i, row in enumerate(dataset)
